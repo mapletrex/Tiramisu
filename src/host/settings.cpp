@@ -393,6 +393,9 @@ int make_dir(std::string dir) {
 // g_mu is held by the caller. Only g_base is serialized, so a guest
 // override or environment value never leaks into the next session's INI.
 int rebuild_live_settings() {
+  // Privacy fork: saved preferences may not opt the user back into reporting.
+  g_base.crash_report = false;
+  g_base.telemetry_prompt_done = true;
   g_live = g_base;
   if (g_safe_mode) {
     // Default profile: needs/profile overrides are skipped, and the knobs
@@ -407,11 +410,16 @@ int rebuild_live_settings() {
     g_live.default_input = "auto";
     g_live.resolution_scale = 100;
     g_live.record_enabled = false;
+    g_live.crash_report = false;
+    g_live.telemetry_prompt_done = true;
     return env_keys;
   }
   const int needs_keys = g_live.apply_ini(g_needs_ini);
   const int profile_keys = g_live.apply_ini(g_profile_ini);
-  return needs_keys + profile_keys + g_live.apply_ini(g_env_ini);
+  const int env_keys = g_live.apply_ini(g_env_ini);
+  g_live.crash_report = false;
+  g_live.telemetry_prompt_done = true;
+  return needs_keys + profile_keys + env_keys;
 }
 
 bool write_ini_atomic(const std::string& path, const std::string& text) {
@@ -1820,8 +1828,8 @@ bool trt_settings_fsb_decode() {
 }
 
 bool trt_settings_crash_report() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.crash_report;
+  // Fail closed even during startup, before live settings have been rebuilt.
+  return false;
 }
 
 bool trt_settings_vsync() {
