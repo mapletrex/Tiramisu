@@ -23,6 +23,9 @@
 #include <winrt/windows.networking.sockets.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.Web.Http.h>
+#include <winrt/windows.security.cryptography.h>
+#include <winrt/windows.security.cryptography.dataprotection.h>
+#include <winrt/windows.web.http.filters.h>
 #include <winrt/windows.web.http.headers.h>
 
 #include <algorithm>
@@ -145,50 +148,83 @@ uint64_t extract_steamid_from_jwt(const std::string& jwt) {
   return steam_extract_steamid_from_jwt(jwt);
 }
 
-// ---- Token file persistence ----
-std::string token_file_path(const std::string& state_dir) {
-  return state_dir + "\\steam.token";
+// Only encrypted session data may reach disk. Never read legacy plaintext.
+std::string token_file_path(const std::string& dir) {
+  return dir + "\\steam.token.protected";
+}
+void remove_session_files(const std::string& dir, bool sign_out) {
+  if (dir.empty()) return;
+  const auto legacy = dir + "\\steam.token";
+  const auto path = token_file_path(dir);
+  DeleteFileA(legacy.c_str());
+  DeleteFileA((legacy + ".tmp").c_str());
+  DeleteFileA((path + ".tmp").c_str());
+  if (sign_out) DeleteFileA(path.c_str());
 }
 
-void save_credentials(const std::string& state_dir, uint64_t steamid64,
-                      const std::string& acct_name, const std::string& persona,
-                      const std::string& refresh_tok,
-                      const std::string& access_tok) {
-  winrt::Windows::Data::Json::JsonObject obj;
-  obj.Insert(L"steamid64", winrt::Windows::Data::Json::JsonValue::CreateStringValue(
-                               u8to16(std::to_string(steamid64))));
-  obj.Insert(L"account_name", winrt::Windows::Data::Json::JsonValue::CreateStringValue(
-                                  u8to16(acct_name)));
-  obj.Insert(L"persona", winrt::Windows::Data::Json::JsonValue::CreateStringValue(
-                             u8to16(persona.empty() ? acct_name : persona)));
-  obj.Insert(L"refresh_token", winrt::Windows::Data::Json::JsonValue::CreateStringValue(
-                                   u8to16(refresh_tok)));
-  obj.Insert(L"access_token", winrt::Windows::Data::Json::JsonValue::CreateStringValue(
-                                  u8to16(access_tok)));
-  std::string json_u8 = u16to8(std::wstring(obj.Stringify().c_str()));
-  const std::string final_path = token_file_path(state_dir);
-  const std::string tmp_path = final_path + ".tmp";
-  FILE* fp = fopen(tmp_path.c_str(), "wb");
-  if (fp) {
-    const size_t written = fwrite(json_u8.data(), 1, json_u8.size(), fp);
-    fflush(fp);
-    fclose(fp);
-    if (written == json_u8.size()) {
-      MoveFileExA(tmp_path.c_str(), final_path.c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    } else {
-      DeleteFileA(tmp_path.c_str());
+// Called from Steam worker threads under g_mu, serialized with sign-out.
+void save_credentials(const std::string& dir, uint64_t sid,
+                      const std::string& account, const std::string& persona,
+                      const std::string& refresh, const std::string&) {
+  trt_steam_set_identity(std::to_string(sid).c_str(),
+                         persona.empty() ? account.c_str() : persona.c_str());
+  if (dir.empty()) return;
+  const auto path = token_file_path(dir);
+  const auto tmp = path + ".tmp";
+  try {
+    using namespace winrt::Windows::Security::Cryptography;
+    using namespace winrt::Windows::Data::Json;
+    JsonObject obj;
+    obj.Insert(L"account", JsonValue::CreateStringValue(u8to16(account)));
+    obj.Insert(L"refresh", JsonValue::CreateStringValue(u8to16(refresh)));
+    obj.Insert(L"id", JsonValue::CreateStringValue(std::to_wstring(sid)));
+    auto plain = CryptographicBuffer::ConvertStringToBinary(obj.Stringify(), BinaryStringEncoding::Utf8);
+    DataProtection::DataProtectionProvider provider{L"LOCAL=user"};
+    auto sealed = provider.ProtectAsync(plain).get();
+    winrt::com_array<uint8_t> bytes;
+    CryptographicBuffer::CopyToByteArray(sealed, bytes);
+    if (bytes.size() && bytes.size() < 65536) {
+      if (FILE* f = fopen(tmp.c_str(), "wb")) {
+        const bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        if (fclose(f) == 0 && ok && MoveFileExA(tmp.c_str(), path.c_str(),
+              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+      }
     }
-  }
-  trt_steam_identity id;
-  id.steamid64 = std::to_string(steamid64);
-  id.persona = persona.empty() ? acct_name : persona;
-  id.method = "steam_qr";
-  id.signed_in = (steamid64 != 0);
-  trt_steam_auth_save(state_dir, id);
-  if (id.signed_in) {
-    trt_steam_set_identity(id.steamid64.c_str(), id.persona.c_str());
-  }
+  } catch (...) { /* No plaintext fallback. */ }
+  remove_session_files(dir, true);
+  log_line("steam: protected storage unavailable; session is memory-only");
+}
+
+void restore_session(const std::string& dir, uint64_t generation) {
+  using namespace winrt::Windows::Security::Cryptography;
+  ensure_winrt_mta();
+  try {
+    std::ifstream file(token_file_path(dir), std::ios::binary | std::ios::ate);
+    if (!file) return;
+    const std::streamoff size = file.tellg();
+    if (size <= 0 || size >= 65536) return;
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), size)) return;
+    file.close();
+    DataProtection::DataProtectionProvider provider;
+    auto plain = provider.UnprotectAsync(CryptographicBuffer::CreateFromByteArray(bytes)).get();
+    auto obj = winrt::Windows::Data::Json::JsonObject::Parse(
+        CryptographicBuffer::ConvertBinaryToString(BinaryStringEncoding::Utf8, plain));
+    auto account = u16to8(std::wstring(obj.GetNamedString(L"account").c_str()));
+    auto refresh = u16to8(std::wstring(obj.GetNamedString(L"refresh").c_str()));
+    const auto sid = std::stoull(std::wstring(obj.GetNamedString(L"id").c_str()));
+    if (!sid || refresh.empty() || extract_steamid_from_jwt(refresh) != sid) return;
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (generation != g_account_generation || g_acct.busy || g_acct.signed_in) return;
+    g_refresh_token = std::move(refresh);
+    g_acct.account_name = account;
+    g_acct.persona = account;
+    g_acct.steamid64 = sid;
+    g_acct.signed_in = true;
+    g_acct.status_line = "Restoring Steam session...";
+    trt_steam_set_identity(std::to_string(sid).c_str(), account.c_str());
+  } catch (...) { log_line("steam: protected session unavailable; sign in again"); }
 }
 
 // ---- WinRT HTTP helpers ----
@@ -201,10 +237,33 @@ std::wstring uri_escape(const std::wstring& s) {
   }
 }
 
+// Credential-bearing API calls must not follow redirects or use the HTTP cache.
+winrt::Windows::Web::Http::HttpClient steam_http() {
+  using namespace winrt::Windows::Web::Http;
+  Filters::HttpBaseProtocolFilter filter;
+  filter.AllowAutoRedirect(false);
+  filter.AllowUI(false);
+  filter.CacheControl().ReadBehavior(Filters::HttpCacheReadBehavior::MostRecent);
+  filter.CacheControl().WriteBehavior(Filters::HttpCacheWriteBehavior::NoCache);
+  return HttpClient{filter};
+}
+
+bool steam_server(const std::string& authority, const std::string& suffix) {
+  const auto pos = authority.find(':');
+  if (pos != std::string::npos && authority.substr(pos) != ":443") return false;
+  const auto host = authority.substr(0, pos);
+  return host.size() > suffix.size() && host.size() <= 253 &&
+         host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") == std::string::npos &&
+         host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 bool http_get_text(const std::string& url, std::string* out, std::string* err) {
   try {
     using namespace winrt::Windows::Web::Http;
-    HttpClient http;
+    if (url.rfind("https://api.steampowered.com/", 0) != 0 &&
+        url.rfind("https://steamcommunity.com/profiles/", 0) != 0 &&
+        url.rfind("https://store.steampowered.com/api/", 0) != 0) return false;
+    auto http = steam_http();
     auto resp = http.GetAsync(winrt::Windows::Foundation::Uri(u8to16(url))).get();
     if (!resp.IsSuccessStatusCode()) {
       if (err) {
@@ -216,8 +275,8 @@ bool http_get_text(const std::string& url, std::string* out, std::string* err) {
     }
     *out = u16to8(std::wstring(resp.Content().ReadAsStringAsync().get().c_str()));
     return true;
-  } catch (winrt::hresult_error const& e) {
-    if (err) *err = u16to8(std::wstring(e.message().c_str()));
+  } catch (winrt::hresult_error const&) {
+    if (err) *err = "Steam network request failed";
     return false;
   } catch (...) {
     if (err) *err = "HTTP GET failed";
@@ -234,7 +293,8 @@ bool http_post_protobuf_steam(const std::string& endpoint,
   try {
     using namespace winrt::Windows::Web::Http;
     using namespace winrt::Windows::Storage::Streams;
-    HttpClient http;
+    if (endpoint.rfind("https://api.steampowered.com/", 0) != 0) return false;
+    auto http = steam_http();
     const std::string url =
         endpoint.find('?') == std::string::npos
             ? (endpoint + "?format=protobuf_raw")
@@ -265,8 +325,8 @@ bool http_post_protobuf_steam(const std::string& endpoint,
     pb_out->resize(buf.Length());
     if (!pb_out->empty()) dr.ReadBytes(*pb_out);
     return true;
-  } catch (winrt::hresult_error const& e) {
-    if (err) *err = u16to8(std::wstring(e.message().c_str()));
+  } catch (winrt::hresult_error const&) {
+    if (err) *err = "Steam network request failed";
     return false;
   } catch (...) {
     if (err) *err = "HTTP POST protobuf failed";
@@ -279,7 +339,8 @@ bool http_post_protobuf_steam(const std::string& endpoint,
                           std::string* err) {
   try {
     using namespace winrt::Windows::Web::Http;
-    HttpClient http;
+    if (endpoint.rfind("https://api.steampowered.com/", 0) != 0) return false;
+    auto http = steam_http();
     const std::wstring body =
         L"input_protobuf_encoded=false&input=" + uri_escape(u8to16(input_json));
     HttpStringContent content(
@@ -298,8 +359,8 @@ bool http_post_protobuf_steam(const std::string& endpoint,
     }
     *out = u16to8(std::wstring(resp.Content().ReadAsStringAsync().get().c_str()));
     return true;
-  } catch (winrt::hresult_error const& e) {
-    if (err) *err = u16to8(std::wstring(e.message().c_str()));
+  } catch (winrt::hresult_error const&) {
+    if (err) *err = "Steam network request failed";
     return false;
   } catch (...) {
     if (err) *err = "HTTP POST failed";
@@ -540,6 +601,10 @@ class cm_session : public std::enable_shared_from_this<cm_session> {
   }
 
   bool connect(const std::string& host, std::string* err) {
+    if (!steam_server(host, ".steamserver.net") && !steam_server(host, ".steampowered.com")) {
+      if (err) *err = "Rejected non-Steam connection manager";
+      return false;
+    }
     try {
       using namespace winrt::Windows::Networking::Sockets;
       ws = MessageWebSocket();
@@ -577,8 +642,8 @@ class cm_session : public std::enable_shared_from_this<cm_session> {
       std::string url = "wss://" + host + "/cmsocket/";
       ws.ConnectAsync(winrt::Windows::Foundation::Uri(u8to16(url))).get();
       return true;
-    } catch (winrt::hresult_error const& e) {
-      if (err) *err = u16to8(std::wstring(e.message().c_str()));
+    } catch (winrt::hresult_error const&) {
+      if (err) *err = "Steam network request failed";
       return false;
     } catch (...) {
       if (err) *err = "CM WebSocket connect failed";
@@ -1107,11 +1172,7 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
                   [](const steam_library_item& a, const steam_library_item& b) {
                     return a.title < b.title;
                   });
-        char msg[128];
-        snprintf(msg, sizeof(msg),
-                 "steam: loaded %zu owned games for SteamID %llu",
-                 fetched_items.size(), (unsigned long long)sid);
-        log_line(msg);
+        log_line("steam: library loaded");
       } else {
         log_line("steam: GetOwnedGames returned empty response.games");
       }
@@ -1237,91 +1298,29 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
 
 void steam_client_init(const std::string& state_dir,
                        const std::string& games_dir) {
+  uint64_t generation;
   {
-    std::lock_guard<std::mutex> lk(g_mu);
+    std::lock_guard<std::mutex> lock(g_mu);
+    generation = ++g_account_generation;
     g_state_dir = state_dir;
     g_games_dir = games_dir;
     g_acct = {};
+    g_refresh_token.clear();
+    g_access_token.clear();
     g_acct.status_line = "press Y to sign in with Steam QR";
-  }
-
-  // Load persisted Steam account token if available
-  FILE* fp = fopen(token_file_path(state_dir).c_str(), "rb");
-  if (fp) {
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    std::string raw;
-    if (sz > 0 && sz < 65536) {
-      raw.resize((size_t)sz);
-      fread(&raw[0], 1, (size_t)sz, fp);
-    }
-    fclose(fp);
-    if (!raw.empty() && raw[0] == '{') {
-      try {
-        auto obj = winrt::Windows::Data::Json::JsonObject::Parse(
-            winrt::hstring(u8to16(raw)));
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (obj.HasKey(L"refresh_token"))
-          g_refresh_token =
-              u16to8(std::wstring(obj.GetNamedString(L"refresh_token").c_str()));
-        if (obj.HasKey(L"access_token"))
-          g_access_token =
-              u16to8(std::wstring(obj.GetNamedString(L"access_token").c_str()));
-        if (obj.HasKey(L"account_name"))
-          g_acct.account_name =
-              u16to8(std::wstring(obj.GetNamedString(L"account_name").c_str()));
-        if (obj.HasKey(L"persona"))
-          g_acct.persona =
-              u16to8(std::wstring(obj.GetNamedString(L"persona").c_str()));
-        if (obj.HasKey(L"steamid64"))
-          g_acct.steamid64 = strtoull(
-              u16to8(std::wstring(obj.GetNamedString(L"steamid64").c_str()))
-                  .c_str(),
-              nullptr, 10);
-      } catch (...) {
-      }
-    } else if (!raw.empty()) {
-      std::lock_guard<std::mutex> lk(g_mu);
-      g_refresh_token = raw;
-      g_acct.steamid64 = extract_steamid_from_jwt(raw);
-    }
-  }
-
-  trt_steam_identity id{};
-  if (trt_steam_auth_load(state_dir, &id) && id.signed_in) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (g_acct.steamid64 == 0)
-      g_acct.steamid64 = strtoull(id.steamid64.c_str(), nullptr, 10);
-    if (g_acct.persona.empty()) g_acct.persona = id.persona;
-  }
-
-  bool do_refresh = false;
-  {
-    std::lock_guard<std::mutex> lk(g_mu);
+    remove_session_files(state_dir, false);
     merge_local_steam_installs(read_local_steam_installs(games_dir), &g_items);
     ++g_library_revision;
-    if (g_acct.steamid64 != 0 || !g_refresh_token.empty()) {
-      if (g_acct.steamid64 == 0)
-        g_acct.steamid64 = extract_steamid_from_jwt(g_refresh_token);
-      if (g_acct.steamid64 != 0 && !g_refresh_token.empty()) {
-        g_acct.signed_in = true;
-        trt_steam_set_identity(std::to_string(g_acct.steamid64).c_str(),
-                               g_acct.persona.empty() ? g_acct.account_name.c_str()
-                                                      : g_acct.persona.c_str());
-        g_acct.status_line = "steam: signed in as " +
-                             (g_acct.persona.empty() ? std::to_string(g_acct.steamid64)
-                                                     : g_acct.persona);
-        do_refresh = true;
-      } else if (g_acct.steamid64 != 0) {
-        g_acct.signed_in = false;
-        g_acct.status_line = "Steam session expired — press Y to sign in with QR";
-      }
+  }
+  if (state_dir.empty()) return;
+  std::thread([state_dir, generation] {
+    restore_session(state_dir, generation);
+    {
+      std::lock_guard<std::mutex> lock(g_mu);
+      if (generation != g_account_generation || !g_acct.signed_in) return;
     }
-  }
-  if (do_refresh) {
-    std::thread([] { fetch_remote_account_data(nullptr); }).detach();
-  }
+    fetch_remote_account_data(nullptr);
+  }).detach();
 }
 
 void steam_client_sign_out() {
@@ -1331,7 +1330,7 @@ void steam_client_sign_out() {
     g_social = {};
     g_download_queue.clear();
     if (g_active_download && !g_install_committed) g_cancel_download = true;
-    DeleteFileA(token_file_path(g_state_dir).c_str());
+    remove_session_files(g_state_dir, true);
     trt_steam_auth_sign_out(g_state_dir);
     trt_steam_set_identity(nullptr, nullptr);
     trt_steam_set_friends(nullptr, 0);
@@ -1591,11 +1590,7 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
             g_acct.busy = false;
             return;
           }
-          char okmsg[192];
-          snprintf(okmsg, sizeof(okmsg),
-                   "steam: signed in! account=%s steamid=%llu",
-                   aname.c_str(), (unsigned long long)sid);
-          log_line(okmsg);
+          log_line("steam: signed in");
           {
             std::lock_guard<std::mutex> lk(g_mu);
             if (generation != g_account_generation) return;
@@ -1628,12 +1623,11 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
       if (generation != g_account_generation) return;
       g_acct.qr_url.clear();
       g_acct.status_line = "Steam QR expired — press Y to generate a new code";
-    } catch (winrt::hresult_error const& e) {
+    } catch (winrt::hresult_error const&) {
       std::lock_guard<std::mutex> lk(g_mu);
       if (generation != g_account_generation) return;
       g_acct.qr_url.clear();
-      g_acct.status_line = "steam auth error: " +
-                           u16to8(std::wstring(e.message().c_str()));
+      g_acct.status_line = "Steam sign-in failed";
     } catch (...) {
       std::lock_guard<std::mutex> lk(g_mu);
       if (generation != g_account_generation) return;
@@ -1882,6 +1876,8 @@ static void start_steam_download(steam_download_job job) {
               cs.vhost = s.HasKey(L"vhost")
                              ? u16to8(std::wstring(s.GetNamedString(L"vhost").c_str()))
                              : cs.host;
+              if (!steam_server(cs.host, ".steamcontent.com") ||
+                  !steam_server(cs.vhost, ".steamcontent.com")) continue;
               if (s.HasKey(L"type"))
                 cs.type = u16to8(std::wstring(s.GetNamedString(L"type").c_str()));
               if (s.HasKey(L"https_support"))
@@ -2343,8 +2339,8 @@ static void start_steam_download(steam_download_job job) {
       if (on_complete) {
         try { on_complete(); } catch (...) { log_line("steam: library refresh callback failed"); }
       }
-    } catch (winrt::hresult_error const& e) {
-      fail(u16to8(std::wstring(e.message().c_str())));
+    } catch (winrt::hresult_error const&) {
+      fail("Steam network request failed");
     } catch (...) {
       fail("unexpected error during Steam depot download");
     }
